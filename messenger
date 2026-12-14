@@ -1,0 +1,274 @@
+#!/usr/bin/env bash
+# Messenger desktop window: patched scrcpy on an Android virtual display,
+# plus the image-paste and file-drop hooks it calls (via SCRCPY_HOOK).
+#
+#   messenger [scrcpy options...]   run (extra options go to scrcpy, e.g. --keyboard=sdk)
+#   messenger pair                  one-time Wi-Fi pairing by QR code (run in a terminal)
+#   messenger paste <file> <mime>   hook: image on the Linux clipboard -> device clipboard -> paste
+#   messenger drop <files...>       hook: dropped files -> Messenger share screen
+#
+# Wireless: after `messenger pair`, adb reconnects by itself over mDNS whenever the phone's
+# Wireless debugging is on. Several devices: set ANDROID_SERIAL (ip:port gets adb connect).
+set -euo pipefail
+
+HERE=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
+SCRCPY=$HERE/build/scrcpy/build/app/scrcpy
+SERVER=$HERE/build/scrcpy-server-v5.1   # scrcpy is not installed: point it at its server
+APK=$HERE/companion/build/companion.apk
+APP_IDS=$HERE/app-ids.txt   # editable list of Messenger app ids, first installed wins
+PKG=local.msgrdesk.companion
+APP_ID_RE='^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$'
+CTL=content://$PKG.ctl
+INBOX=/sdcard/Android/data/$PKG/files/inbox
+RUN=${XDG_RUNTIME_DIR:-/tmp}/messenger-desk
+# Explicit Messenger share activity (pkg/cls), only if SEND resolves to several
+SHARE_TARGET=${MESSENGER_SHARE_TARGET:-}
+# 0 if Messenger rejects pasted images: pasted images then open the share screen
+IMAGE_PASTE=${MESSENGER_IMAGE_PASTE:-1}
+
+die() { echo "messenger: $*" >&2; exit 1; }
+
+# Device-side file name: only [A-Za-z0-9._-] (names reach the adb shell command line),
+# no leading dot, at most 200 chars (keeping the extension).
+safe_name() {
+    local n=${1##*/}
+    n=${n//[^A-Za-z0-9._-]/_}
+    (( ${#n} <= 200 )) || n=${n: -200}
+    [[ $n != .* ]] || n=_${n#.}
+    printf '%s' "${n:-file}"
+}
+
+# Prints scrcpy output and records the virtual display id from the server log line
+# "New display: WxH/dpi (id=N)"; with the link listener up, tells the companion that
+# links opened on that display go to Linux.
+track_display() {
+    local line id
+    while IFS= read -r line; do
+        printf '%s\n' "$line"
+        if [[ $line =~ New\ display:.*\(id=([0-9]+)\) ]]; then
+            id=${BASH_REMATCH[1]}
+            printf '%s\n' "$id" > "$RUN/display"
+            [[ -z ${LINK_PORT:-} ]] || adb shell content call --uri "$CTL" --method session --arg "$id" \
+                --extra "port:i:$LINK_PORT" --extra "token:s:$LINK_TOKEN" >/dev/null &
+        fi
+    done
+}
+
+# Opens links tapped in the window in the Linux browser (see link-listener.py)
+start_link_listener() {
+    LINK_TOKEN=$(head -c 48 /dev/urandom | base64 -w0)
+    LINK_TOKEN=${LINK_TOKEN//[^A-Za-z0-9]/}
+    coproc LISTENER { LINK_TOKEN=$LINK_TOKEN exec python3 -I "$HERE/link-listener.py"; }
+    read -r LINK_PORT <&"${LISTENER[0]}" || die "link listener did not start"
+    trap 'kill "$LISTENER_PID" 2>/dev/null' EXIT
+}
+
+# What the running launcher recorded for the hooks: "display" (virtual display id) or "app"
+run_state() {
+    local value
+    value=$(cat "$RUN/$1" 2>/dev/null) || die "$1 unknown (is messenger running?)"
+    printf '%s' "$value"
+}
+
+# Application ids from app-ids.txt, validated (they reach the adb shell command line)
+app_ids() {
+    local line id rest n=0
+    while IFS= read -r line || [[ -n $line ]]; do
+        n=$((n + 1))
+        read -r id rest <<<"${line%%#*}" || true
+        [[ -n $id ]] || continue
+        [[ -z $rest && $id =~ $APP_ID_RE ]] \
+            || die "$APP_IDS:$n: not an application id: $line"
+        printf '%s\n' "$id"
+    done < "$APP_IDS"
+}
+
+# First of <ids> (newline-separated) present in <`pm list packages` output>
+first_installed() {
+    local id
+    for id in $1; do
+        if grep -qxF "package:$id" <<<"$2"; then
+            printf '%s' "$id"
+            return 0
+        fi
+    done
+    return 1
+}
+
+wait_device() {
+    until timeout 10 adb wait-for-device 2>/dev/null; do
+        [[ ${ANDROID_SERIAL:-} != *:* ]] || adb connect "$ANDROID_SERIAL" >/dev/null 2>&1 || true
+        sleep 3
+    done
+}
+
+# Prints ip:port of the first `adb mdns services` entry of service <type>, named <name>
+# (any if empty), at IPv4 <ip> (any if empty).
+mdns_find() {
+    adb mdns services | awk -F'\t' -v n="${1:-}" -v t="$2" -v ip="${3:-}" '
+        $2 ~ "^" t "\\." && (n == "" || $1 == n) && (ip == "" || index($3, ip ":") == 1) {
+            print $3; exit
+        }'
+}
+
+# mdns_find, retried for up to 2 minutes
+mdns_wait() {
+    local addr i
+    for (( i = 0; i < 120; i++ )); do
+        addr=$(mdns_find "$@") || true
+        if [[ -n $addr ]]; then
+            printf '%s' "$addr"
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}
+
+# Android 11+ "Pair device with QR code": the QR carries a service name and password;
+# the phone then advertises that name over mDNS for `adb pair`.
+pair() {
+    command -v qrencode >/dev/null || die "qrencode is missing: sudo pacman -S qrencode"
+    local name=messenger-desk-$RANDOM pass addr
+    pass=$(head -c 48 /dev/urandom | base64 -w0)
+    pass=${pass//[^A-Za-z0-9]/}
+    pass=${pass:0:16}
+
+    qrencode -t ANSIUTF8 "WIFI:T:ADB;S:$name;P:$pass;;"
+    echo "On the phone (same Wi-Fi as this PC): Developer options > Wireless debugging >"
+    echo "Pair device with QR code, then scan the code above. Waiting up to 2 minutes..."
+    addr=$(mdns_wait "$name" _adb-tls-pairing) \
+        || die "phone not found over mDNS (same network? UDP 5353 allowed?). Fallback: Pair device with pairing code, then: adb pair IP:PORT CODE"
+    adb pair "$addr" "$pass"
+
+    # adb auto-connects paired phones it sees over mDNS; connect by hand if it has not
+    if ! timeout 10 adb wait-for-device 2>/dev/null; then
+        addr=$(mdns_wait "" _adb-tls-connect "${addr%:*}") \
+            || die "paired, but the phone's Wireless debugging service was not found"
+        adb connect "$addr"
+    fi
+    adb devices -l
+}
+
+preflight() {
+    wait_device
+    local sdk
+    sdk=$(adb shell getprop ro.build.version.sdk | tr -d '\r')
+    (( sdk >= 34 )) || die "Android 14+ (SDK 34) required, device has SDK $sdk"
+    # The virtual display shares the phone's power state (display group 0 on Samsung,
+    # despite OWN_DISPLAY_GROUP): asleep, it renders nothing. Wake it; scrcpy then keeps
+    # it awake (--keep-active) with the phone's own panel off (--turn-screen-off).
+    adb shell input keyevent KEYCODE_WAKEUP
+    local ids
+    ids=$(app_ids)
+    # --user current: plain `pm list packages` also reads users the shell may not access
+    # (Samsung Secure Folder is user 150) and fails with a SecurityException
+    APP=$(first_installed "$ids" "$(adb shell pm list packages --user current | tr -d '\r')") \
+        || die "none of the app ids in $APP_IDS is installed on the device:" $ids
+    printf '%s\n' "$APP" > "$RUN/app"
+
+    # (Re)install the companion when the phone's copy differs from the built one
+    [[ -f $APK ]] || die "build the companion first: $HERE/companion/build.sh"
+    local installed
+    installed=$(adb shell pm path "$PKG" 2>/dev/null | tr -d '\r') || true
+    installed=${installed#package:}
+    if [[ -z $installed || $(adb shell sha256sum "$installed" | cut -d' ' -f1) != $(sha256sum < "$APK" | cut -d' ' -f1) ]]; then
+        adb install -r "$APK" >/dev/null
+    fi
+
+    # Links: tunnel the listener port, and record the phone's real browser for links
+    # tapped on the phone itself (only while the companion is not the default browser)
+    adb reverse "tcp:$LINK_PORT" "tcp:$LINK_PORT" >/dev/null
+    local browser extra=()
+    browser=$(adb shell cmd role get-role-holders android.app.role.BROWSER | tr -d '\r' | head -n 1)
+    if [[ $browser != "$PKG" ]]; then
+        [[ ! $browser =~ $APP_ID_RE ]] || extra=(--extra "browser:s:$browser")
+        echo "messenger: to open links from the window in the Linux browser, make" \
+            "\"Messenger desktop companion\" the phone's default browser (Settings > Apps >" \
+            "Choose default apps > Browser app); links tapped on the phone keep using ${browser:-the chooser}" >&2
+    fi
+    adb shell content call --uri "$CTL" --method init "${extra[@]}" >/dev/null
+}
+
+run() {
+    [[ -x $SCRCPY && -f $SERVER ]] || die "build scrcpy first: $HERE/build-scrcpy.sh"
+    mkdir -p "$RUN"
+    start_link_listener
+    local rc failures=0
+    while :; do
+        preflight
+        rm -f "$RUN/display"
+        set +e
+        SDL_APP_ID=messenger-desk SCRCPY_HOOK="$HERE/messenger" SCRCPY_SERVER_PATH="$SERVER" \
+            SCRCPY_ICON_DIR="$HERE/build/scrcpy/app/data" "$SCRCPY" \
+            --new-display --flex-display --start-app="$APP" --keep-active --turn-screen-off \
+            --no-vd-system-decorations --no-vd-destroy-content --vd-name=Messenger \
+            --window-title=Messenger --keyboard=uhid "$@" 2>&1 | track_display
+        rc=${PIPESTATUS[0]}
+        set -e
+        case $rc in
+            0) return 0 ;;                                   # window closed
+            2) failures=0; echo "messenger: device disconnected, reconnecting" >&2 ;;
+            *) (( ++failures < 3 )) || die "scrcpy failed $failures times (exit $rc)" ;;
+        esac
+        sleep 2
+    done
+}
+
+hook_paste() {
+    local file=$1 mime=$2 ext name
+    trap "rm -f -- $(printf %q "$file")" EXIT   # expanded now: $file is gone at exit
+    # The MIME type comes from whatever app owns the Linux clipboard
+    [[ $mime =~ ^image/[A-Za-z0-9.+-]+$ ]] || die "unexpected clipboard type: $mime"
+    ext=${mime#image/}
+    ext=$(safe_name "${ext%%+*}")   # svg+xml -> svg
+    if (( ! IMAGE_PASTE )); then
+        local img
+        img=$RUN/image-$(date +%s).$ext
+        cp "$file" "$img"
+        hook_drop "$img"
+        rm -f "$img"
+        return
+    fi
+    name=clip-$(date +%s%N).$ext
+    adb push -q "$file" "$INBOX/$name" >/dev/null
+    adb shell content call --uri "$CTL" --method clip --arg "$name" --extra "mime:s:$mime" >/dev/null
+    adb shell input -d "$(run_state display)" keyevent KEYCODE_PASTE
+}
+
+hook_drop() {
+    local f n names=()
+    local -A seen=()
+    for f; do
+        if [[ ! -f $f ]]; then
+            echo "messenger: skipping $f (not a regular file)" >&2
+            continue
+        fi
+        n=$(safe_name "$f")
+        [[ -z ${seen[$n]:-} ]] || n=${#names[@]}-$n   # same name twice in one drop
+        seen[$n]=1
+        names+=("$n")
+        adb push -q "$f" "$INBOX/$n" >/dev/null
+    done
+    (( ${#names[@]} )) || return 0
+    # Share into the running app, or into one explicit activity of it
+    local app target
+    app=$(run_state app)
+    target=${SHARE_TARGET:-$app}
+    [[ $target == "$app" || ($target == "$app/"* && $target =~ ^[A-Za-z0-9._]+/[A-Za-z0-9._]+$) ]] \
+        || die "MESSENGER_SHARE_TARGET must be an activity of $app (pkg/cls): $target"
+    local IFS=,
+    adb shell content call --uri "$CTL" --method stage --arg "${names[*]}" --extra "target:s:$target" >/dev/null
+    adb shell am start --display "$(run_state display)" -n "$PKG/.Share" >/dev/null
+}
+
+main() {
+    case ${1:-} in
+        paste) shift; (( $# == 2 )) || die "usage: messenger paste <file> <mime>"; hook_paste "$@" ;;
+        drop) shift; hook_drop "$@" ;;
+        pair) pair ;;
+        *) run "$@" ;;
+    esac
+}
+
+[[ ${BASH_SOURCE[0]} != "$0" ]] || main "$@"

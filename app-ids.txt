@@ -1,0 +1,5 @@
+# Android application ids messenger can run, one per line, in order of preference.
+# The first id installed on the phone is opened in the window and receives
+# dropped files. Lines starting with # and blank lines are ignored.
+com.facebook.orca
+com.facebook.orca.hush

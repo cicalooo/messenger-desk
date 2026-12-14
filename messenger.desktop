@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Messenger
+Comment=Messenger app on the phone, in an Android virtual display (scrcpy)
+Exec=messenger
+Icon=internet-chat
+Terminal=false
+StartupWMClass=messenger-desk
+Categories=Network;InstantMessaging;
