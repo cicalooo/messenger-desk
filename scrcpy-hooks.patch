@@ -1,0 +1,248 @@
+diff --git a/app/src/input_manager.c b/app/src/input_manager.c
+index fa5e715..29f1354 100644
+--- a/app/src/input_manager.c
++++ b/app/src/input_manager.c
+@@ -1,8 +1,10 @@
+ #include "input_manager.h"
+ 
+ #include <assert.h>
++#include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <unistd.h>
+ #include <SDL3/SDL.h>
+ 
+ #include "android/input.h"
+@@ -12,7 +14,9 @@
+ #include "screen.h"
+ #include "shortcut_mod.h"
+ #include "util/log.h"
++#include "util/process.h"
+ #include "util/sdl.h"
++#include "util/thread.h"
+ 
+ void
+ sc_input_manager_init(struct sc_input_manager *im,
+@@ -49,6 +53,124 @@ sc_input_manager_init(struct sc_input_manager *im,
+     im->next_sequence = 1; // 0 is reserved for SC_SEQUENCE_INVALID
+ 
+     im->disconnected = false;
++
++    im->drop_count = 0;
++}
++
++struct sc_hook_job {
++    // hook, verb, args..., NULL
++    char *argv[3 + ARRAY_LEN(((struct sc_input_manager *) 0)->drops)];
++};
++
++static void
++free_hook_job(struct sc_hook_job *job) {
++    for (char **arg = job->argv; *arg; ++arg) {
++        free(*arg);
++    }
++    free(job);
++}
++
++static int
++run_hook(void *data) {
++    struct sc_hook_job *job = data;
++    sc_pid pid;
++    if (sc_process_execute((const char *const *) job->argv, &pid, 0)
++            == SC_PROCESS_SUCCESS) {
++        sc_process_wait(pid, true);
++    } else {
++        LOGE("Could not execute hook: %s", job->argv[0]);
++    }
++    free_hook_job(job);
++    return 0;
++}
++
++// Run "$SCRCPY_HOOK <verb> <args...>" without blocking the event loop.
++// Takes ownership of args (freed even on failure).
++static bool
++spawn_hook(const char *verb, char **args, unsigned n) {
++    struct sc_hook_job *job = calloc(1, sizeof(*job));
++    bool ok = job && n + 3 <= ARRAY_LEN(job->argv);
++    if (ok) {
++        job->argv[0] = strdup(getenv("SCRCPY_HOOK"));
++        job->argv[1] = strdup(verb);
++        ok = job->argv[0] && job->argv[1];
++    }
++    if (!ok) {
++        LOG_OOM();
++        if (job) {
++            free(job->argv[0]);
++            free(job->argv[1]);
++            free(job);
++        }
++        for (unsigned i = 0; i < n; ++i) {
++            free(args[i]);
++        }
++        return false;
++    }
++    memcpy(&job->argv[2], args, n * sizeof(*args));
++
++    sc_thread thread;
++    if (!sc_thread_create(&thread, run_hook, "scrcpy-hook", job)) {
++        LOGE("Could not start hook thread");
++        free_hook_job(job);
++        return false;
++    }
++    SDL_DetachThread(thread.thread);
++    return true;
++}
++
++// If the computer clipboard holds an image, save it to a private temp file
++// and hand it to "$SCRCPY_HOOK paste <file> <mime>".
++static bool
++paste_image_via_hook(void) {
++    if (!getenv("SCRCPY_HOOK")) {
++        return false;
++    }
++
++    size_t count;
++    char **types = SDL_GetClipboardMimeTypes(&count);
++    if (!types) {
++        return false;
++    }
++    const char *mime = NULL;
++    for (size_t i = 0; i < count; ++i) {
++        if (!strncmp(types[i], "image/", 6)) {
++            mime = types[i];
++            break;
++        }
++    }
++
++    bool ok = false;
++    size_t size;
++    void *data = mime ? SDL_GetClipboardData(mime, &size) : NULL;
++    if (data) {
++        const char *dir = getenv("XDG_RUNTIME_DIR");
++        char path[4096];
++        snprintf(path, sizeof(path), "%s/scrcpy-paste-XXXXXX",
++                 dir ? dir : "/tmp");
++        int fd = mkstemp(path); // 0600
++        if (fd != -1) {
++            ok = write(fd, data, size) == (ssize_t) size;
++            ok &= !close(fd);
++            if (ok) {
++                char *args[] = {strdup(path), strdup(mime)};
++                ok = args[0] && args[1] && spawn_hook("paste", args, 2);
++                if (!args[0] || !args[1]) {
++                    free(args[0]);
++                    free(args[1]);
++                }
++            }
++            if (!ok) {
++                unlink(path);
++            }
++        }
++        if (!ok) {
++            LOGW("Could not hand the clipboard image to the hook");
++        }
++        SDL_free(data);
++    }
++    SDL_free(types);
++    return ok;
+ }
+ 
+ static void
+@@ -688,23 +810,34 @@ sc_input_manager_process_key(struct sc_input_manager *im,
+             return;
+         }
+ 
+-        // Request an acknowledgement only if necessary
+-        uint64_t sequence = im->kp->async_paste ? im->next_sequence
+-                                                : SC_SEQUENCE_INVALID;
+-
+-        // Synchronize the computer clipboard to the device clipboard before
+-        // sending Ctrl+v, to allow seamless copy-paste.
+-        bool ok = set_device_clipboard(im, false, sequence);
+-        if (!ok) {
+-            LOGW("Clipboard could not be synchronized, Ctrl+v not injected");
+-            return;
+-        }
++        if (!SDL_HasClipboardText()) {
++            // An image-only (or empty) computer clipboard must not overwrite
++            // the device clipboard with "": paste the image via the hook, or
++            // forward Ctrl+v so the device pastes its own clipboard.
++            if (paste_image_via_hook()) {
++                return; // the hook sets the device clipboard and pastes
++            }
++        } else {
++            // Request an acknowledgement only if necessary
++            uint64_t sequence = im->kp->async_paste ? im->next_sequence
++                                                    : SC_SEQUENCE_INVALID;
++
++            // Synchronize the computer clipboard to the device clipboard
++            // before sending Ctrl+v, to allow seamless copy-paste.
++            bool ok = set_device_clipboard(im, false, sequence);
++            if (!ok) {
++                LOGW("Clipboard could not be synchronized, "
++                     "Ctrl+v not injected");
++                return;
++            }
+ 
+-        if (im->kp->async_paste) {
+-            // The key processor must wait for this ack before injecting Ctrl+v
+-            ack_to_wait = sequence;
+-            // Increment only when the request succeeded
+-            ++im->next_sequence;
++            if (im->kp->async_paste) {
++                // The key processor must wait for this ack before injecting
++                // Ctrl+v
++                ack_to_wait = sequence;
++                // Increment only when the request succeeded
++                ++im->next_sequence;
++            }
+         }
+     }
+ 
+@@ -1140,6 +1273,18 @@ sc_input_manager_process_file(struct sc_input_manager *im,
+         return;
+     }
+ 
++    if (getenv("SCRCPY_HOOK")) {
++        // Batched until SDL_EVENT_DROP_COMPLETE, then "$SCRCPY_HOOK drop ..."
++        // shortcut: files past 32 in one drop are ignored; raise if needed
++        if (im->drop_count < ARRAY_LEN(im->drops)) {
++            im->drops[im->drop_count++] = file;
++        } else {
++            LOGW("Too many files dropped, ignoring %s", file);
++            free(file);
++        }
++        return;
++    }
++
+     enum sc_file_pusher_action action;
+     if (is_apk(file)) {
+         action = SC_FILE_PUSHER_ACTION_INSTALL_APK;
+@@ -1202,6 +1347,12 @@ sc_input_manager_handle_event(struct sc_input_manager *im,
+         case SDL_EVENT_DROP_FILE:
+             sc_input_manager_process_file(im, &event->drop);
+             break;
++        case SDL_EVENT_DROP_COMPLETE:
++            if (im->drop_count) {
++                spawn_hook("drop", im->drops, im->drop_count);
++                im->drop_count = 0;
++            }
++            break;
+         case SC_EVENT_DEVICE_DISCONNECTED:
+             sc_input_manager_on_device_disconnected(im);
+             break;
+diff --git a/app/src/input_manager.h b/app/src/input_manager.h
+index c986cbc..1b5d85e 100644
+--- a/app/src/input_manager.h
++++ b/app/src/input_manager.h
+@@ -48,6 +48,10 @@ struct sc_input_manager {
+     uint64_t next_sequence; // used for request acknowledgements
+ 
+     bool disconnected;
++
++    // SCRCPY_HOOK: files dropped since the last SDL_EVENT_DROP_COMPLETE
++    char *drops[32];
++    unsigned drop_count;
+ };
+ 
+ struct sc_input_manager_params {
