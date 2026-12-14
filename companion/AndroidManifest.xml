@@ -1,0 +1,70 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="local.msgrdesk.companion"
+    android:versionCode="1"
+    android:versionName="1">
+
+    <uses-sdk android:minSdkVersion="34" android:targetSdkVersion="36" />
+
+    <!-- Only to reach the Linux link listener on 127.0.0.1 (adb reverse) -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <!-- Share targets come from app-ids.txt at run time, so see every share receiver;
+         browsers, to hand links tapped on the phone itself to the real browser. -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.SEND" />
+            <data android:mimeType="*/*" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.SEND_MULTIPLE" />
+            <data android:mimeType="*/*" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <category android:name="android.intent.category.BROWSABLE" />
+            <data android:scheme="https" />
+        </intent>
+    </queries>
+
+    <application android:label="Messenger desktop companion" android:hasCode="true">
+
+        <!-- Commands from adb shell; call() rejects every uid but shell -->
+        <provider
+            android:name=".Ctl"
+            android:authorities="local.msgrdesk.companion.ctl"
+            android:exported="true" />
+
+        <!-- Serves inbox files to apps holding a URI grant only -->
+        <provider
+            android:name=".Inbox"
+            android:authorities="local.msgrdesk.companion.files"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+
+        <!-- Started by "am start" on the virtual display; shares the batch shell staged -->
+        <activity
+            android:name=".Share"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:theme="@android:style/Theme.NoDisplay" />
+
+        <!-- Browser role: links from the desktop window go to Linux, others to the
+             phone browser recorded by Ctl init -->
+        <activity
+            android:name=".Link"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:theme="@android:style/Theme.NoDisplay">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="http" />
+                <data android:scheme="https" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
